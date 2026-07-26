@@ -6,8 +6,6 @@
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
-#include <zephyr/sys/device_mmio.h>
-#include <zephyr/sys/mem_manage.h>
 
 #include <lvgl.h>
 
@@ -62,19 +60,6 @@ static int btn_states[5] = {0};
 static int scan_idx = 0;
 
 static void doom_enter(void) {
-  // Map Doom Memory Region (manually reserved in DTS)
-  uintptr_t doom_phys = 0x87000000;
-  size_t doom_size = 6 * 1024 * 1024;
-  uint32_t flags = K_MEM_CACHE_WB | K_MEM_PERM_RW;
-
-  mm_reg_t virt_addr;
-  device_map(&virt_addr, doom_phys, doom_size, flags);
-
-  extern volatile uintptr_t doom_virt_addr;
-  doom_virt_addr = (uintptr_t)virt_addr;
-
-  printk("DOOM: Mapped 0x%lx to 0x%lx\n", doom_phys, doom_virt_addr);
-
   doom_scr = lv_obj_create(NULL);
   lv_scr_load(doom_scr);
 

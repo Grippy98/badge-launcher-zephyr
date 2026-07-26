@@ -1,6 +1,7 @@
 #include "i2c_scanner_app.h"
-#include <zephyr/drivers/gpio.h>
-#include <zephyr/kernel.h>
+
+#include <errno.h>
+#include <stdio.h>
 
 LOG_MODULE_REGISTER(i2c_scanner_app, LOG_LEVEL_INF);
 
@@ -30,13 +31,22 @@ typedef enum { STATE_SELECT_BUS, STATE_SCANNING, STATE_RESULTS } ScannerState;
 static ScannerState current_state = STATE_SELECT_BUS;
 static int selected_bus_index = 0; // 0=I2C0, 1=I2C1, 2=I2C2
 
-static const struct device *i2c_devs[3];
+static const struct device *const i2c_devs[] = {
+    DEVICE_DT_GET(DT_ALIAS(i2c0)),
+    DEVICE_DT_GET(DT_ALIAS(i2c1)),
+    DEVICE_DT_GET(DT_ALIAS(i2c2)),
+};
 static int64_t last_action_time = 0;
 
-static void init_i2c_devs(void) {
-  i2c_devs[0] = DEVICE_DT_GET(DT_ALIAS(i2c0));
-  i2c_devs[1] = DEVICE_DT_GET(DT_ALIAS(i2c1));
-  i2c_devs[2] = DEVICE_DT_GET(DT_ALIAS(i2c2));
+static int probe_address(const struct device *dev, uint8_t address) {
+  uint8_t unused;
+  struct i2c_msg msg = {
+      .buf = &unused,
+      .len = 0U,
+      .flags = I2C_MSG_WRITE | I2C_MSG_STOP,
+  };
+
+  return i2c_transfer(dev, &msg, 1, address);
 }
 
 // Helper to create a standard button
@@ -69,14 +79,13 @@ static void highlight_btn(lv_obj_t *btn, bool selected) {
 static void scan_bus(int bus_idx) {
   lv_label_set_text(status_label, "Scanning...");
   lv_obj_clean(result_area);
-  lv_task_handler(); // Force update UI before blocking
+  lv_timer_handler(); // Update the e-paper UI before the blocking scan.
 
-  if (i2c_devs[0] == NULL)
-    init_i2c_devs();
   const struct device *dev = i2c_devs[bus_idx];
 
-  if (!dev || !device_is_ready(dev)) {
+  if (!device_is_ready(dev)) {
     lv_label_set_text(status_label, "Error: Device Not Ready");
+    LOG_ERR("I2C%d is not ready", bus_idx);
     return;
   }
 
@@ -84,15 +93,20 @@ static void scan_bus(int bus_idx) {
   int ret = i2c_configure(dev, I2C_SPEED_SET(I2C_SPEED_STANDARD) |
                                    I2C_MODE_CONTROLLER);
   if (ret < 0) {
-    LOG_ERR("I2C Configure Failed: %d", ret);
+    LOG_ERR("I2C%d configure failed: %d", bus_idx, ret);
     lv_label_set_text_fmt(status_label, "Config Error: %d", ret);
     return;
   }
 
+  lv_obj_t *addresses_label = lv_label_create(result_area);
+  lv_obj_set_width(addresses_label, LV_PCT(100));
+  lv_obj_set_style_text_align(addresses_label, LV_TEXT_ALIGN_CENTER, 0);
+  lv_label_set_long_mode(addresses_label, LV_LABEL_LONG_DOT);
+
   // Grid Container
   lv_obj_t *grid = lv_obj_create(result_area);
-  // 16 cols * 17px (15+2 gap) ~= 272 width. 8 rows * 17px ~= 136 height.
-  lv_obj_set_size(grid, 280, 150);
+  // 16 cols * 17px (15+2 gap) ~= 272 width. 8 rows ~= 136px.
+  lv_obj_set_size(grid, 280, 138);
   lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
   lv_obj_set_style_pad_all(grid, 2, 0);
   lv_obj_set_style_pad_gap(grid, 2, 0);
@@ -101,24 +115,45 @@ static void scan_bus(int bus_idx) {
   // ensure)
   lv_obj_set_align(grid, LV_ALIGN_CENTER);
 
-  int width = 15;
-  int height = 15;
+  const int width = 15;
+  const int height = 15;
   int count = 0;
+  char addresses[96] = {0};
+  size_t addresses_used = 0;
+  bool bus_failed = false;
 
   for (int i = 0; i < 128; i++) {
-    bool scanned = (i >= 0x03 && i <= 0x77);
+    bool scanned = (i >= 0x08 && i <= 0x77);
     bool found = false;
 
     if (scanned) {
-      struct i2c_msg msgs[1];
-      uint8_t dst;
-      msgs[0].buf = &dst;
-      msgs[0].len = 0;
-      msgs[0].flags = I2C_MSG_WRITE | I2C_MSG_STOP;
+      ret = probe_address(dev, i);
+      if (ret == -ETIMEDOUT || ret == -EBUSY) {
+        LOG_WRN("I2C%d stalled at 0x%02x; attempting recovery", bus_idx, i);
+        int recovery_ret = i2c_recover_bus(dev);
 
-      if (i2c_transfer(dev, &msgs[0], 1, i) == 0) {
+        if (recovery_ret == 0) {
+          ret = probe_address(dev, i);
+        }
+        if (ret == -ETIMEDOUT || ret == -EBUSY) {
+          LOG_ERR("I2C%d recovery failed at 0x%02x: %d", bus_idx, i, ret);
+          bus_failed = true;
+        }
+      }
+
+      if (ret == 0) {
         found = true;
         count++;
+        if (addresses_used < sizeof(addresses)) {
+          int written = snprintf(addresses + addresses_used,
+                                 sizeof(addresses) - addresses_used,
+                                 "%s0x%02x", addresses_used ? " " : "", i);
+
+          if (written > 0) {
+            addresses_used += MIN((size_t)written,
+                                  sizeof(addresses) - addresses_used);
+          }
+        }
       }
     }
 
@@ -141,14 +176,21 @@ static void scan_bus(int bus_idx) {
       }
     }
 
-    // Tooltip/Number (optional, maybe too small)
-    // For now simple visual grid
+    // Stop after drawing the failing address so the UI still identifies where
+    // the controller became stuck.
+    if (bus_failed) {
+      break;
+    }
   }
 
-  if (count > 100) {
-    lv_label_set_text(status_label, "BUS STUCK LOW!");
+  if (bus_failed) {
+    lv_label_set_text(status_label, "Bus Error (recovery failed)");
+    lv_label_set_text(addresses_label, "Check SDA/SCL wiring and pull-ups");
   } else {
-    lv_label_set_text_fmt(status_label, "Found %d Devices", count);
+    lv_label_set_text_fmt(status_label, "Found %d device%s", count,
+                          count == 1 ? "" : "s");
+    lv_label_set_text(addresses_label,
+                      count ? addresses : "No address acknowledged");
   }
 }
 
@@ -183,8 +225,8 @@ static void i2c_scanner_enter(void) {
                         LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
   btn_i2c0 = create_btn(btn_cont, "I2C 0");
-  btn_i2c1 = create_btn(btn_cont, "I2C 1*");
-  btn_i2c2 = create_btn(btn_cont, "I2C 2*");
+  btn_i2c1 = create_btn(btn_cont, "I2C 1");
+  btn_i2c2 = create_btn(btn_cont, "I2C 2");
 
   highlight_btn(btn_i2c0, true);
   highlight_btn(btn_i2c1, false);
@@ -219,16 +261,6 @@ static void i2c_scanner_enter(void) {
 }
 
 static void i2c_scanner_update(void) {
-  // Read GPIOs
-  static const struct gpio_dt_spec btn_up =
-      GPIO_DT_SPEC_GET(DT_ALIAS(btn_up), gpios);
-  static const struct gpio_dt_spec btn_left =
-      GPIO_DT_SPEC_GET(DT_ALIAS(btn_left), gpios);
-  static const struct gpio_dt_spec btn_right =
-      GPIO_DT_SPEC_GET(DT_ALIAS(btn_right), gpios);
-  static const struct gpio_dt_spec btn_select =
-      GPIO_DT_SPEC_GET(DT_ALIAS(btn_select), gpios);
-
   // Debounce / Edge State
   static int up_prev = 0, right_prev = 0, left_prev = 0, select_prev = 0;
 

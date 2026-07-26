@@ -39,7 +39,6 @@ static int invader_count;
 
 // Invader Movement State
 static int invader_move_dir; // 1 (Right) or -1 (Left)
-static int invader_move_timer;
 static int invader_move_speed; // ms delay
 
 // --- UI Objects ---

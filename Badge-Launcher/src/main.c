@@ -17,6 +17,7 @@
 #include "space_invaders.h"
 #include "timer_app.h"
 
+#include <errno.h>
 #include <zephyr/drivers/display.h>
 #include <zephyr/random/random.h>
 #include <zephyr/version.h>
@@ -537,25 +538,37 @@ App menu_app = {.name = "Menu",
                 .update = menu_update,
                 .exit = menu_exit};
 
+static int configure_gpio(const char *name, const struct gpio_dt_spec *gpio,
+                          gpio_flags_t flags) {
+  if (!gpio_is_ready_dt(gpio)) {
+    LOG_ERR("%s GPIO controller is not ready", name);
+    return -ENODEV;
+  }
+
+  int ret = gpio_pin_configure_dt(gpio, flags);
+  if (ret < 0) {
+    LOG_ERR("Failed to configure %s: %d", name, ret);
+  }
+
+  return ret;
+}
+
 int main(void) {
   /* Init Drivers */
-  printk("EARLY BOOT: Entering main()\n");
-  gpio_pin_configure_dt(&btn_up, GPIO_INPUT);
-  gpio_pin_configure_dt(&btn_down, GPIO_INPUT);
-  gpio_pin_configure_dt(&btn_left, GPIO_INPUT);
-  gpio_pin_configure_dt(&btn_right, GPIO_INPUT);
-  gpio_pin_configure_dt(&btn_select, GPIO_INPUT);
-  gpio_pin_configure_dt(&btn_back, GPIO_INPUT);
+  LOG_INF("Starting BeagleBadge launcher on Zephyr %s",
+          KERNEL_VERSION_STRING);
+  configure_gpio("UP button", &btn_up, GPIO_INPUT);
+  configure_gpio("DOWN button", &btn_down, GPIO_INPUT);
+  configure_gpio("LEFT button", &btn_left, GPIO_INPUT);
+  configure_gpio("RIGHT button", &btn_right, GPIO_INPUT);
+  configure_gpio("SELECT button", &btn_select, GPIO_INPUT);
+  configure_gpio("BACK button", &btn_back, GPIO_INPUT);
 
   // Outputs
-  if (gpio_is_ready_dt(&led_red))
-    gpio_pin_configure_dt(&led_red, GPIO_OUTPUT_INACTIVE);
-  if (gpio_is_ready_dt(&led_green))
-    gpio_pin_configure_dt(&led_green, GPIO_OUTPUT_INACTIVE);
-  if (gpio_is_ready_dt(&led_blue))
-    gpio_pin_configure_dt(&led_blue, GPIO_OUTPUT_INACTIVE);
-  if (gpio_is_ready_dt(&buzzer))
-    gpio_pin_configure_dt(&buzzer, GPIO_OUTPUT_INACTIVE);
+  configure_gpio("red LED", &led_red, GPIO_OUTPUT_INACTIVE);
+  configure_gpio("green LED", &led_green, GPIO_OUTPUT_INACTIVE);
+  configure_gpio("blue LED", &led_blue, GPIO_OUTPUT_INACTIVE);
+  configure_gpio("buzzer", &buzzer, GPIO_OUTPUT_INACTIVE);
 
   current_app = &menu_app;
   current_app->enter();

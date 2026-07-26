@@ -1,0 +1,19 @@
+manifest:
+  version: "1.2"
+
+  projects:
+    - name: zephyr
+      url: https://github.com/zephyrproject-rtos/zephyr
+      revision: 6ab04eeedd2036cdae06538056bc55848f9e5f82
+      west-commands: scripts/west-commands.yml
+      import:
+        path-prefix: deps
+        name-allowlist:
+          - lvgl
+    - name: doomgeneric
+      url: https://github.com/ozkl/doomgeneric
+      revision: dcb7a8dbc7a16ce3dda29382ac9aae9d77d21284
+      path: deps/doomgeneric
+
+  self:
+    path: badge-launcher-zephyr

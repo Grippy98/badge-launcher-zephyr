@@ -10,14 +10,6 @@ static lv_obj_t *label_right;
 static lv_obj_t *label_select;
 static lv_obj_t *label_back;
 
-/* State */
-static bool state_up = false;
-static bool state_down = false;
-static bool state_left = false;
-static bool state_right = false;
-static bool state_select = false;
-static bool state_back_btn = false;
-
 static void update_label(lv_obj_t *label, bool pressed) {
   if (pressed) {
     lv_obj_set_style_text_decor(label, LV_TEXT_DECOR_UNDERLINE, 0);
@@ -26,15 +18,6 @@ static void update_label(lv_obj_t *label, bool pressed) {
     lv_obj_set_style_text_decor(label, LV_TEXT_DECOR_NONE, 0);
     lv_obj_set_style_text_color(label, lv_color_make(100, 100, 100), 0); // Grey
   }
-}
-
-static void update_ui(void) {
-  update_label(label_up, state_up);
-  update_label(label_down, state_down);
-  update_label(label_left, state_left);
-  update_label(label_right, state_right);
-  update_label(label_select, state_select);
-  update_label(label_back, state_back_btn);
 }
 
 static void button_test_enter(void) {

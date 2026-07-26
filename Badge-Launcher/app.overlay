@@ -1,10 +1,14 @@
 /*
- * Copyright (C) 2024 BeagleBoard.org
+ * BeagleBadge application hardware configuration.
+ *
+ * Pin assignments are from the BeagleBadge Rev A V0.7 schematic and use the
+ * AM62L hardware I2C controllers provided by upstream Zephyr.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/pinctrl/ti-k3-pinctrl.h>
 
 / {
 	aliases {
@@ -14,68 +18,92 @@
 		btn-right = &btn_right;
 		btn-select = &btn_select;
 		btn-back = &btn_back;
-		led-red = &led_red_dummy;
-		led-green = &led_green_dummy;
-		led-blue = &led_blue_dummy;
+		led-red = &led_red;
+		led-green = &led_green;
+		led-blue = &led_blue;
 		buzzer = &buzzer;
-		i2c0 = &i2c0_gpio;
-		i2c1 = &i2c1_gpio;
-		i2c2 = &i2c2_gpio;
+		i2c0 = &main_i2c0;
+		i2c1 = &main_i2c1;
+		i2c2 = &main_i2c2;
 	};
 
 	leds {
 		compatible = "gpio-leds";
-		led_red_dummy: led_red_dummy {
-			gpios = <&main_gpio0_0 0 GPIO_ACTIVE_HIGH>;
-			label = "Dummy Red LED";
+
+		/* Use bank-local pins while upstream AM62L maps GPIO83 to pin 17. */
+		led_red: led-red {
+			gpios = <&main_gpio0_2 19 GPIO_ACTIVE_HIGH>;
+			label = "RGB red";
 		};
-		led_green_dummy: led_green_dummy {
-			gpios = <&main_gpio0_0 1 GPIO_ACTIVE_HIGH>;
-			label = "Dummy Green LED";
+
+		led_green: led-green {
+			gpios = <&main_gpio0_2 17 GPIO_ACTIVE_HIGH>;
+			label = "RGB green";
 		};
-		led_blue_dummy: led_blue_dummy {
-			gpios = <&main_gpio0_0 2 GPIO_ACTIVE_HIGH>;
-			label = "Dummy Blue LED";
+
+		led_blue: led-blue {
+			gpios = <&main_gpio0_2 18 GPIO_ACTIVE_HIGH>;
+			label = "RGB blue";
 		};
 	};
 
 	buzzers {
-		compatible = "gpio-leds"; // Move this to PWM when that starts working
+		compatible = "gpio-leds";
 
-		buzzer: buzzer_0 {
+		buzzer: buzzer {
 			gpios = <&main_gpio0_0 29 GPIO_ACTIVE_HIGH>;
-			label = "Buzzer";
+			label = "Passive buzzer";
 		};
 	};
+};
 
-
-	i2c0_gpio: i2c0_gpio {
-		compatible = "gpio-i2c";
-		status = "okay";
-		sda-gpios = <&main_gpio0_0 4 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
-		scl-gpios = <&main_gpio0_0 5 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
-		clock-frequency = <100000>;
-		#address-cells = <1>;
-		#size-cells = <0>;
+&wkup_pinctrl {
+	badge_i2c0_default: badge-i2c0-default {
+		pinmux = <K3_PINMUX(0x01cc, PIN_INPUT_PULLUP, MUX_MODE_0)>,
+			 <K3_PINMUX(0x01d0, PIN_INPUT_PULLUP, MUX_MODE_0)>;
 	};
 
-	i2c1_gpio: i2c1_gpio {
-		compatible = "gpio-i2c";
-		status = "okay";
-		sda-gpios = <&main_gpio0_0 6 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
-		scl-gpios = <&main_gpio0_0 7 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
-		clock-frequency = <100000>;
-		#address-cells = <1>;
-		#size-cells = <0>;
+	badge_i2c1_default: badge-i2c1-default {
+		pinmux = <K3_PINMUX(0x01d4, PIN_INPUT_PULLUP, MUX_MODE_0)>,
+			 <K3_PINMUX(0x01d8, PIN_INPUT_PULLUP, MUX_MODE_0)>;
 	};
 
-	i2c2_gpio: i2c2_gpio {
-		compatible = "gpio-i2c";
-		status = "okay";
-		sda-gpios = <&main_gpio0_0 8 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
-		scl-gpios = <&main_gpio0_0 9 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
-		clock-frequency = <100000>;
-		#address-cells = <1>;
-		#size-cells = <0>;
+	badge_i2c2_default: badge-i2c2-default {
+		pinmux = <K3_PINMUX(0x01dc, PIN_INPUT_PULLUP, MUX_MODE_0)>,
+			 <K3_PINMUX(0x01e0, PIN_INPUT_PULLUP, MUX_MODE_0)>;
 	};
+
+	badge_rgb_leds_default: badge-rgb-leds-default {
+		pinmux = <K3_PINMUX(0x0188, PIN_OUTPUT, MUX_MODE_7)>,
+			 <K3_PINMUX(0x018c, PIN_OUTPUT, MUX_MODE_7)>,
+			 <K3_PINMUX(0x0190, PIN_OUTPUT, MUX_MODE_7)>;
+	};
+};
+
+&main_gpio0_2 {
+	pinctrl-0 = <&btn_right_pins_default>,
+		    <&badge_rgb_leds_default>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&main_i2c0 {
+	clock-frequency = <100000>;
+	pinctrl-0 = <&badge_i2c0_default>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&main_i2c1 {
+	clock-frequency = <100000>;
+	pinctrl-0 = <&badge_i2c1_default>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+&main_i2c2 {
+	clock-frequency = <100000>;
+	pinctrl-0 = <&badge_i2c2_default>;
+	pinctrl-names = "default";
+	status = "okay";
 };

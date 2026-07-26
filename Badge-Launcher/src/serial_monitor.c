@@ -18,9 +18,8 @@ static char temp_read_buf[64];
 
 // UART Callback
 static void serial_cb(const struct device *dev, void *user_data) {
-  if (!uart_irq_update(dev)) {
-    return;
-  }
+  ARG_UNUSED(user_data);
+  uart_irq_update(dev);
 
   if (uart_irq_rx_ready(dev)) {
     uint8_t c;
@@ -71,7 +70,6 @@ static void serial_monitor_enter(void) {
 static void serial_monitor_update(void) {
   // Poll Buffer
   if (ta) {
-    uint8_t *data;
     uint32_t len;
 
     // Peek/Read from Ring Buffer

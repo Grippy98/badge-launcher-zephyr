@@ -1,14 +1,17 @@
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <zephyr/toolchain.h>
 
 // Missing Doom Globals
 int drone = 0;
 int net_client_connected = 0;
 
-volatile uintptr_t doom_virt_addr = 0;
+static uint8_t doom_zone[6 * 1024 * 1024] __aligned(8);
 
 // Import the WAD data from w_file_zephyr.c / doom_wad.c
 extern unsigned char src_doomgeneric_doom1_wad[];
@@ -18,8 +21,8 @@ extern unsigned int src_doomgeneric_doom1_wad_len;
 static off_t dummy_wad_offset = 0;
 
 void *I_ZoneBase(int *size) {
-  *size = 6 * 1024 * 1024;
-  return (void *)doom_virt_addr;
+  *size = sizeof(doom_zone);
+  return doom_zone;
 }
 
 // POSIX Stubs for Zephyr/Picolibc
@@ -102,8 +105,6 @@ int mkdir(const char *pathname, mode_t mode) {
   errno = EACCES;
   return -1;
 }
-
-#include <string.h>
 
 int fstat(int fd, struct stat *statbuf) {
   statbuf->st_mode = S_IFREG | 0777;
