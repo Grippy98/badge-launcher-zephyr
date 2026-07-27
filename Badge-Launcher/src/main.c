@@ -19,6 +19,7 @@
 
 #include <errno.h>
 #include <zephyr/drivers/display.h>
+#include <lvgl_zephyr.h>
 #include <zephyr/random/random.h>
 #include <zephyr/version.h>
 
@@ -554,9 +555,31 @@ static int configure_gpio(const char *name, const struct gpio_dt_spec *gpio,
 }
 
 int main(void) {
+  const struct device *display = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
+
   /* Init Drivers */
   LOG_INF("Starting BeagleBadge launcher on Zephyr %s",
           KERNEL_VERSION_STRING);
+
+  if (!device_is_ready(display)) {
+    LOG_ERR("Display initialization failed: -%u", display->state->init_res);
+    return -ENODEV;
+  }
+
+  /*
+   * LVGL normally initializes before main(). Keep this explicit guard so a
+   * display-init regression cannot lead to allocations from an uninitialized
+   * LVGL heap.
+   */
+  if (!lv_is_initialized()) {
+    int ret = lvgl_init();
+
+    if (ret < 0) {
+      LOG_ERR("LVGL initialization failed: %d", ret);
+      return ret;
+    }
+  }
+
   configure_gpio("UP button", &btn_up, GPIO_INPUT);
   configure_gpio("DOWN button", &btn_down, GPIO_INPUT);
   configure_gpio("LEFT button", &btn_left, GPIO_INPUT);

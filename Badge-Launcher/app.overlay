@@ -10,6 +10,24 @@
 #include <zephyr/dt-bindings/gpio/gpio.h>
 #include <zephyr/dt-bindings/pinctrl/ti-k3-pinctrl.h>
 
+/*
+ * The upstream board currently names the firmware reservation correctly as
+ * 32 MiB but starts the Zephyr DDR region at 0x80200000.  U-Boot and the board
+ * documentation load Zephyr after that reservation at 0x82000000, so keep the
+ * link address aligned with the documented handoff address.
+ */
+/delete-node/ &zephyr_ddr;
+
+&ddr0 {
+	badge_zephyr_ddr: memory@82000000 {
+		reg = <0x82000000 0x0e000000>;
+	};
+};
+
+&{/chosen} {
+	zephyr,sram = &badge_zephyr_ddr;
+};
+
 / {
 	aliases {
 		btn-up = &btn_up;

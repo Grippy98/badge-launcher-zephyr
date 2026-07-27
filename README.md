@@ -12,6 +12,8 @@ display.
 - Uses the upstream button definitions; the old out-of-tree button patch is no
   longer required.
 - Configures the schematic-correct RGB LED and passive buzzer GPIOs.
+- Carries focused Zephyr patches for the SSD1683 panel layout and OMAP I2C
+  polling driver until those fixes are available upstream.
 - Pins Zephyr and DoomGeneric revisions in `west.yml` for reproducible builds.
 
 Zephyr 4.4.1 is the latest stable release at the time of this update, but it was
@@ -44,15 +46,25 @@ The three UI choices map directly to AM62L hardware controllers at 100 kHz:
 | I2C 1 | `main_i2c1` (`i2c@20010000`) | Qwiic, mikroBUS, DSI, and Grove connectors |
 | I2C 2 | `main_i2c2` (`i2c@20020000`) | Second Qwiic connector |
 
-The on-screen scanner probes normal 7-bit addresses (`0x08` through `0x77`) and
-asks the Zephyr OMAP driver to recover the bus after a timeout or stuck-bus
-condition. The same buses can be tested over the boot console:
+The on-screen scanner probes normal 7-bit addresses (`0x08` through `0x77`) with
+a one-byte read. The OMAP controller does not have a reliable zero-length
+address-only transfer, so Zephyr's generic `i2c scan` shell command intentionally
+reports no devices with this driver patch. A read probe can miss a write-only
+target, but avoids modifying a target register.
+
+The scanner attempts recovery and stops after a timeout or stuck-bus condition.
+An empty Qwiic bus may report this condition because its device-provided pull-ups
+are absent. Known onboard devices can be tested over the boot console:
 
 ```text
-i2c scan i2c@20000000
-i2c scan i2c@20010000
-i2c scan i2c@20020000
+i2c direct_read i2c@20000000 0x50 1
+i2c direct_read i2c@20000000 0x55 1
+i2c read_byte i2c@20000000 0x6a 0x0f
 ```
+
+On the tested Rev A badge, these commands read the EEPROM and fuel gauge and
+return the IMU's expected `WHO_AM_I` value of `0x6a`. The optional SHT40 at
+`0x44` did not acknowledge under either Linux or Zephyr.
 
 These mappings are based on the
 [BeagleBadge Rev A V0.7 schematic](https://github.com/beagleboard/BeagleBadge/blob/main/design/BeagleBadge_RevA_V0.7_SCH_251107.pdf).
@@ -74,6 +86,11 @@ python -m pip install west
 
 west init -m https://github.com/Grippy98/badge-launcher-zephyr --mr main
 west update
+
+for patch in badge-launcher-zephyr/patches/zephyr/*.patch; do
+  git -C deps/zephyr apply "$PWD/$patch"
+done
+
 west packages pip --install
 west sdk install --toolchains aarch64-zephyr-elf
 
@@ -84,10 +101,33 @@ west build -p always \
 
 The loadable image is `build/zephyr/zephyr.bin`.
 
-For an existing workspace, run `west update` after any `west.yml` change and use
-`west build -p always` after changing the devicetree overlay or Kconfig.
+Apply the dependency patches once after a clean `west update`. For an existing
+workspace, run `west update` after any `west.yml` change, reapply the patches if
+Zephyr was reset to its pinned revision, and use `west build -p always` after
+changing the devicetree overlay or Kconfig.
 
-## Run from U-Boot with USB DFU
+## Install from U-Boot with USB DFU
+
+The current BeagleBadge U-Boot boot selector looks for `zephyr.bin` in the root
+of the SD card's FAT boot partition. To update that file directly, run this on
+the badge's U-Boot console:
+
+```text
+env set dfu_alt_info 'zephyr.bin fat 1 1'
+dfu 0 mmc 1
+```
+
+Then run this on the host:
+
+```bash
+dfu-util -a zephyr.bin -D build/zephyr/zephyr.bin
+```
+
+Exit DFU with Ctrl-C on the U-Boot console, reset, and choose
+`Zephyr / Badge Launcher`. This is the preferred development path because the
+boot selector performs the complete AM62L handoff before starting Zephyr.
+
+For a temporary RAM-only download, use:
 
 On the badge's U-Boot console:
 
@@ -99,7 +139,7 @@ dfu 0 ram 0
 On the host:
 
 ```bash
-sudo dfu-util -R -D build/zephyr/zephyr.bin
+dfu-util -a zephyr.bin -D build/zephyr/zephyr.bin
 ```
 
 Then start the image from U-Boot:

@@ -39,14 +39,10 @@ static const struct device *const i2c_devs[] = {
 static int64_t last_action_time = 0;
 
 static int probe_address(const struct device *dev, uint8_t address) {
-  uint8_t unused;
-  struct i2c_msg msg = {
-      .buf = &unused,
-      .len = 0U,
-      .flags = I2C_MSG_WRITE | I2C_MSG_STOP,
-  };
+  uint8_t value;
 
-  return i2c_transfer(dev, &msg, 1, address);
+  /* OMAP does not reliably support the shell scanner's zero-length write. */
+  return i2c_read(dev, &value, sizeof(value), address);
 }
 
 // Helper to create a standard button

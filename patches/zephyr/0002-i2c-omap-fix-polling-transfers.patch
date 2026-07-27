@@ -1,0 +1,348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BeagleBadge maintainers <maintainers@beagleboard.org>
+Date: Mon, 27 Jul 2026 00:00:00 -0500
+Subject: [PATCH] i2c: omap: fix polling FIFO transfers and timeouts
+
+Program FIFO thresholds with the hardware's N-1 encoding and transfer the
+configured threshold on ready events rather than the current FIFO occupancy.
+The old TX path commonly wrote zero bytes and waited the full timeout.
+
+Clear status bits with exact write-one-to-clear masks, distinguish real
+timeouts from FIFO errors, restore the controller after recovery, and avoid
+leaking the transfer lock when the bus-busy check fails. Reject zero-length
+messages because this controller has no reliable address-only probe mode.
+---
+ drivers/i2c/i2c_omap.c | 135 +++++++++++++++++++++++++++++++++++--------------
+ 1 file changed, 98 insertions(+), 37 deletions(-)
+
+diff --git a/drivers/i2c/i2c_omap.c b/drivers/i2c/i2c_omap.c
+index d9d5d6e82a2..4889bec31b1 100644
+--- a/drivers/i2c/i2c_omap.c
++++ b/drivers/i2c/i2c_omap.c
+@@ -30,6 +30,7 @@ LOG_MODULE_REGISTER(omap_i2c, CONFIG_I2C_LOG_LEVEL);
+ #define I2C_BITRATE_STANDARD 100000
+ #define I2C_BUFSTAT_RX_MASK  GENMASK(13, 8)
+ #define I2C_BUFSTAT_TX_MASK  GENMASK(5, 0)
++#define I2C_BUFSTAT_FIFODEPTH_MASK GENMASK(15, 14)
+ 
+ /* I2C Registers */
+ typedef struct {
+@@ -83,6 +84,10 @@ typedef struct {
+ #define I2C_OMAP_STAT_ARDY BIT(2)  /* Register access ready */
+ #define I2C_OMAP_STAT_NACK BIT(1)  /* No ack interrupt enable */
+ #define I2C_OMAP_STAT_AL   BIT(0)  /* Arbitration lost */
++#define I2C_OMAP_STAT_CLEAR_MASK                                                               \
++	(I2C_OMAP_STAT_XDR | I2C_OMAP_STAT_RDR | I2C_OMAP_STAT_ROVR | I2C_OMAP_STAT_XUDF |     \
++	 I2C_OMAP_STAT_XRDY | I2C_OMAP_STAT_RRDY | I2C_OMAP_STAT_ARDY | I2C_OMAP_STAT_NACK |   \
++	 I2C_OMAP_STAT_AL)
+ 
+ /* I2C System Test Register (I2C_OMAP_SYSTEST): */
+ #define I2C_OMAP_SYSTEST_ST_EN       BIT(15)   /* System test enable */
+@@ -130,6 +135,8 @@ struct i2c_omap_data {
+ 	struct i2c_omap_speed_config speed_config;
+ 	struct i2c_msg current_msg;
+ 	struct k_sem lock;
++	uint8_t fifo_size;
++	uint8_t threshold;
+ 	bool receiver;
+ 	bool bb_valid;
+ };
+@@ -204,6 +211,7 @@ static int i2c_omap_set_speed(const struct device *dev, uint32_t speed)
+ 	/* If configured for High Speed */
+ 	switch (speed) {
+ 	case I2C_BITRATE_FAST:
++		data->speed = I2C_OMAP_SPEED_FAST;
+ 		/* Fast mode */
+ 		data->speed_config = (struct i2c_omap_speed_config){
+ 			.pscstate = 9,
+@@ -212,6 +220,7 @@ static int i2c_omap_set_speed(const struct device *dev, uint32_t speed)
+ 		};
+ 		break;
+ 	case I2C_BITRATE_STANDARD:
++		data->speed = I2C_OMAP_SPEED_STANDARD;
+ 		/* Standard mode */
+ 		data->speed_config = (struct i2c_omap_speed_config){
+ 			.pscstate = 23,
+@@ -240,6 +249,7 @@ static int i2c_omap_configure(const struct device *dev, uint32_t dev_config)
+ {
+ 	uint32_t speed_cfg = I2C_BITRATE_STANDARD;
+ 	struct i2c_omap_data *data = DEV_DATA(dev);
++	int ret;
+ 
+ 	switch (I2C_SPEED_GET(dev_config)) {
+ 	case I2C_SPEED_STANDARD:
+@@ -255,7 +265,12 @@ static int i2c_omap_configure(const struct device *dev, uint32_t dev_config)
+ 		return -ENOTSUP;
+ 	}
+ 	k_sem_take(&data->lock, K_FOREVER);
+-	i2c_omap_set_speed(dev, speed_cfg);
++	ret = i2c_omap_set_speed(dev, speed_cfg);
++
++	if (ret < 0) {
++		k_sem_give(&data->lock);
++		return ret;
++	}
+ 	i2c_omap_init_ll(dev);
+ 	k_sem_give(&data->lock);
+ 	return 0;
+@@ -269,7 +284,7 @@ static int i2c_omap_configure(const struct device *dev, uint32_t dev_config)
+  * @param dev Pointer to the I2C device structure
+  * @param num_bytes Number of bytes to transmit or receive
+  */
+-static void i2c_omap_transmit_receive_data(const struct device *dev, uint8_t num_bytes)
++static void i2c_omap_transmit_receive_data(const struct device *dev, uint32_t num_bytes)
+ {
+ 	struct i2c_omap_data *data = DEV_DATA(dev);
+ 	volatile i2c_omap_regs_t *i2c_base_addr = DEV_I2C_BASE(dev);
+@@ -295,18 +310,35 @@ static void i2c_omap_transmit_receive_data(const struct device *dev, uint8_t num
+  * @param dev Pointer to the device structure.
+  * @param size The new size of the FIFO buffer.
+  */
+-static void i2c_omap_resize_fifo(const struct device *dev, uint8_t size)
++static void i2c_omap_resize_fifo(const struct device *dev, uint32_t size)
+ {
+ 	struct i2c_omap_data *data = DEV_DATA(dev);
+ 	volatile i2c_omap_regs_t *i2c_base_addr = DEV_I2C_BASE(dev);
++	uint32_t buf = i2c_base_addr->BUF;
++
++	if (data->fifo_size == 0U) {
++		uint32_t fifo_depth = FIELD_GET(I2C_BUFSTAT_FIFODEPTH_MASK,
++						 i2c_base_addr->BUFSTAT);
++
++		data->fifo_size = (8U << fifo_depth) / 2U;
++	}
++
++	/*
++	 * The threshold registers encode N bytes as N - 1.  Keep the
++	 * threshold at least one for small messages and no larger than
++	 * half of the hardware FIFO, matching the TI Linux driver.
++	 */
++	data->threshold = CLAMP(size, 1U, data->fifo_size);
+ 
+ 	if (data->receiver) {
+-		i2c_base_addr->BUF &= I2C_OMAP_BUF_RXFIF_CLR;
+-		i2c_base_addr->BUF |= ((size) << 8) | I2C_OMAP_BUF_RXFIF_CLR;
++		buf &= ~I2C_BUFSTAT_RX_MASK;
++		buf |= ((data->threshold - 1U) << 8) | I2C_OMAP_BUF_RXFIF_CLR;
+ 	} else {
+-		i2c_base_addr->BUF &= I2C_OMAP_BUF_TXFIF_CLR;
+-		i2c_base_addr->BUF |= (size) | I2C_OMAP_BUF_TXFIF_CLR;
++		buf &= ~I2C_BUFSTAT_TX_MASK;
++		buf |= (data->threshold - 1U) | I2C_OMAP_BUF_TXFIF_CLR;
+ 	}
++
++	i2c_base_addr->BUF = buf;
+ }
+ 
+ #ifdef CONFIG_I2C_OMAP_BUS_RECOVERY
+@@ -378,7 +410,6 @@ static void i2c_omap_set_scl(void *io_context, int state)
+ 
+ static int i2c_omap_recover_bus(const struct device *dev)
+ {
+-	const struct i2c_omap_cfg *cfg = DEV_CFG(dev);
+ 	volatile i2c_omap_regs_t *i2c_base_addr = DEV_I2C_BASE(dev);
+ 	struct i2c_omap_data *data = DEV_DATA(dev);
+ 
+@@ -404,6 +435,7 @@ restore:
+ 	i2c_base_addr->SYSTEST &= ~(I2C_OMAP_SYSTEST_ST_EN | I2C_OMAP_SYSTEST_TMODE_MASK |
+ 				    I2C_OMAP_SYSTEST_SCL_O | I2C_OMAP_SYSTEST_SDA_O);
+ 	i2c_omap_reset(dev);
++	i2c_omap_init_ll(dev);
+ 	k_sem_give(&data->lock);
+ 	return error;
+ }
+@@ -424,10 +456,10 @@ restore:
+ static int i2c_omap_wait_for_bb(const struct device *dev)
+ {
+ 	volatile i2c_omap_regs_t *i2c_base_addr = DEV_I2C_BASE(dev);
+-	uint32_t timeout = k_uptime_get_32() + I2C_OMAP_TIMEOUT;
++	k_timepoint_t end = sys_timepoint_calc(K_MSEC(I2C_OMAP_TIMEOUT));
+ 
+ 	while (i2c_base_addr->STAT & I2C_OMAP_STAT_BB) {
+-		if (k_uptime_get_32() > timeout) {
++		if (sys_timepoint_expired(end)) {
+ 			LOG_ERR("Bus busy timeout");
+ #ifdef CONFIG_I2C_OMAP_BUS_RECOVERY
+ 			return i2c_omap_recover_bus(dev);
+@@ -456,8 +488,9 @@ static int i2c_omap_transfer_message_ll(const struct device *dev)
+ {
+ 	struct i2c_omap_data *data = DEV_DATA(dev);
+ 	volatile i2c_omap_regs_t *i2c_base_addr = DEV_I2C_BASE(dev);
+-	uint32_t stat = i2c_base_addr->STAT, result = 0;
+-	uint8_t num_bytes;
++	uint32_t stat = i2c_base_addr->STAT;
++	uint32_t num_bytes;
++	int result = 0;
+ 
+ 	if (data->receiver) {
+ 		stat &= ~(I2C_OMAP_STAT_XDR | I2C_OMAP_STAT_XRDY);
+@@ -466,51 +499,64 @@ static int i2c_omap_transfer_message_ll(const struct device *dev)
+ 	}
+ 	if (stat & I2C_OMAP_STAT_NACK) {
+ 		result |= I2C_OMAP_STAT_NACK;
+-		i2c_base_addr->STAT |= I2C_OMAP_STAT_NACK;
++		i2c_base_addr->STAT = I2C_OMAP_STAT_NACK;
+ 	}
+ 	if (stat & I2C_OMAP_STAT_AL) {
+ 		result |= I2C_OMAP_STAT_AL;
+-		i2c_base_addr->STAT |= I2C_OMAP_STAT_AL;
++		i2c_base_addr->STAT = I2C_OMAP_STAT_AL;
+ 	}
+ 	if (stat & I2C_OMAP_STAT_ARDY) {
+-		i2c_base_addr->STAT |= I2C_OMAP_STAT_ARDY;
++		i2c_base_addr->STAT = I2C_OMAP_STAT_ARDY;
+ 	}
+ 	if (stat & (I2C_OMAP_STAT_ARDY | I2C_OMAP_STAT_NACK | I2C_OMAP_STAT_AL)) {
+-
+-		i2c_base_addr->STAT |=
+-			(I2C_OMAP_STAT_RRDY | I2C_OMAP_STAT_RDR | I2C_OMAP_STAT_XRDY |
+-			 I2C_OMAP_STAT_XDR | I2C_OMAP_STAT_ARDY);
++		i2c_base_addr->STAT = I2C_OMAP_STAT_RRDY | I2C_OMAP_STAT_RDR |
++				      I2C_OMAP_STAT_XRDY | I2C_OMAP_STAT_XDR |
++				      I2C_OMAP_STAT_ARDY;
+ 		return result;
+ 	}
+ 
+ 	/* Handle receive logic */
+-	if (stat & (I2C_OMAP_STAT_RRDY | I2C_OMAP_STAT_RDR)) {
+-		num_bytes = FIELD_GET(I2C_BUFSTAT_RX_MASK, i2c_base_addr->BUFSTAT);
++	if (stat & I2C_OMAP_STAT_RDR) {
++		num_bytes = data->current_msg.len;
++		if (num_bytes > 0) {
++			i2c_omap_transmit_receive_data(dev, num_bytes);
++		}
++		i2c_base_addr->STAT = I2C_OMAP_STAT_RDR;
++		return RETRY;
++	}
++	if (stat & I2C_OMAP_STAT_RRDY) {
++		num_bytes = MIN(data->threshold, data->current_msg.len);
+ 		if (num_bytes > 0) {
+ 			i2c_omap_transmit_receive_data(dev, num_bytes);
+ 		}
+-		i2c_base_addr->STAT |=
+-			(stat & I2C_OMAP_STAT_RRDY) ? I2C_OMAP_STAT_RRDY : I2C_OMAP_STAT_RDR;
++		i2c_base_addr->STAT = I2C_OMAP_STAT_RRDY;
+ 		return RETRY;
+ 	}
+ 
+ 	/* Handle transmit logic */
+-	if (stat & (I2C_OMAP_STAT_XRDY | I2C_OMAP_STAT_XDR)) {
+-		num_bytes = FIELD_GET(I2C_BUFSTAT_TX_MASK, i2c_base_addr->BUFSTAT);
++	if (stat & I2C_OMAP_STAT_XDR) {
++		num_bytes = data->current_msg.len;
+ 		if (num_bytes > 0) {
+ 			i2c_omap_transmit_receive_data(dev, num_bytes);
+ 		}
+-		i2c_base_addr->STAT |=
+-			(stat & I2C_OMAP_STAT_XRDY) ? I2C_OMAP_STAT_XRDY : I2C_OMAP_STAT_XDR;
++		i2c_base_addr->STAT = I2C_OMAP_STAT_XDR;
++		return RETRY;
++	}
++	if (stat & I2C_OMAP_STAT_XRDY) {
++		num_bytes = MIN(data->threshold, data->current_msg.len);
++		if (num_bytes > 0) {
++			i2c_omap_transmit_receive_data(dev, num_bytes);
++		}
++		i2c_base_addr->STAT = I2C_OMAP_STAT_XRDY;
+ 		return RETRY;
+ 	}
+ 
+ 	if (stat & I2C_OMAP_STAT_ROVR) {
+-		i2c_base_addr->STAT |= I2C_OMAP_STAT_ROVR;
++		i2c_base_addr->STAT = I2C_OMAP_STAT_ROVR;
+ 		return I2C_OMAP_STAT_ROVR;
+ 	}
+ 	if (stat & I2C_OMAP_STAT_XUDF) {
+-		i2c_base_addr->STAT |= I2C_OMAP_STAT_XUDF;
++		i2c_base_addr->STAT = I2C_OMAP_STAT_XUDF;
+ 		return I2C_OMAP_STAT_XUDF;
+ 	}
+ 	return RETRY;
+@@ -543,6 +589,12 @@ static int i2c_omap_transfer_message(const struct device *dev, struct i2c_msg *m
+ 	k_timepoint_t end;
+ 	uint16_t control_reg;
+ 	int result = 0;
++
++	/* The OMAP controller has no reliable address-only transfer mode. */
++	if (msg->len == 0U) {
++		return -ENOTSUP;
++	}
++
+ 	/* Determine message direction (read or write) and update the receiver flag */
+ 	data->receiver = msg->flags & I2C_MSG_READ;
+ 	/* Adjust the FIFO size according to the message length */
+@@ -553,6 +605,8 @@ static int i2c_omap_transfer_message(const struct device *dev, struct i2c_msg *m
+ 	data->current_msg = *msg;
+ 	/* Set the message length in the I2C controller */
+ 	i2c_base_addr->CNT = msg->len;
++	/* Drop stale write-one-to-clear status from a previous transaction. */
++	i2c_base_addr->STAT = I2C_OMAP_STAT_CLEAR_MASK;
+ 	/* Clear FIFO buffers */
+ 	control_reg = i2c_base_addr->BUF;
+ 	control_reg |= I2C_OMAP_BUF_RXFIF_CLR | I2C_OMAP_BUF_TXFIF_CLR;
+@@ -565,7 +619,7 @@ static int i2c_omap_transfer_message(const struct device *dev, struct i2c_msg *m
+ 	/* Prepare the control register for the I2C operation */
+ 	control_reg = I2C_OMAP_CON_EN | I2C_OMAP_CON_MST | I2C_OMAP_CON_STT;
+ 	/* Enable high-speed mode if required by the transfer speed */
+-	if (data->speed > I2C_BITRATE_FAST) {
++	if (data->speed > I2C_OMAP_SPEED_FAST) {
+ 		control_reg |= I2C_OMAP_CON_OPMODE_HS;
+ 	}
+ 	/* Set the STOP condition if it's specified in the message flags */
+@@ -584,6 +638,12 @@ static int i2c_omap_transfer_message(const struct device *dev, struct i2c_msg *m
+ 	do {
+ 		result = i2c_omap_transfer_message_ll(dev);
+ 	} while (result == RETRY && !sys_timepoint_expired(end));
++	if (result == RETRY) {
++		LOG_ERR("transfer timeout");
++		i2c_omap_reset(dev);
++		i2c_omap_init_ll(dev);
++		return -ETIMEDOUT;
++	}
+ 
+ 	/* If no errors occurred, return success */
+ 	if (!result) {
+@@ -598,7 +658,7 @@ static int i2c_omap_transfer_message(const struct device *dev, struct i2c_msg *m
+ 		return -EIO; /* Receiver overrun or transmitter underflow */
+ 	}
+ 	/* Handle arbitration loss and NACK errors */
+-	if (result & (I2C_OMAP_STAT_AL | -EAGAIN)) {
++	if (result & I2C_OMAP_STAT_AL) {
+ 		return -EAGAIN;
+ 	}
+ 	if (result & I2C_OMAP_STAT_NACK) {
+@@ -630,15 +690,15 @@ static int i2c_omap_transfer_message(const struct device *dev, struct i2c_msg *m
+ static int i2c_omap_transfer_main(const struct device *dev, struct i2c_msg msg[], int num,
+ 				  bool polling, uint16_t addr)
+ {
+-	int ret;
+-
+-	ret = i2c_omap_wait_for_bb(dev);
+ 	struct i2c_omap_data *data = DEV_DATA(dev);
++	int bb_ret;
++	int ret = 0;
+ 
+-	k_sem_take(&data->lock, K_FOREVER);
++	ret = i2c_omap_wait_for_bb(dev);
+ 	if (ret < 0) {
+ 		return ret;
+ 	}
++	k_sem_take(&data->lock, K_FOREVER);
+ 	for (int msg_idx = 0; msg_idx < num; msg_idx++) {
+ 		ret = i2c_omap_transfer_message(dev, &msg[msg_idx], polling, addr);
+ 		if (ret < 0) {
+@@ -646,8 +706,9 @@ static int i2c_omap_transfer_main(const struct device *dev, struct i2c_msg msg[]
+ 		}
+ 	}
+ 	k_sem_give(&data->lock);
+-	i2c_omap_wait_for_bb(dev);
+-	return ret;
++	bb_ret = i2c_omap_wait_for_bb(dev);
++
++	return ret < 0 ? ret : bb_ret;
+ }
+ 
+ /**
+-- 
+2.50.1
+
