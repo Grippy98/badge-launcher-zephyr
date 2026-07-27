@@ -25,7 +25,10 @@ stable tag once a Zephyr release containing the BeagleBadge board is available.
 ## Applications
 
 The launcher contains badge mode, a DVD screensaver, a timer, chip tunes, a
-serial monitor, a button test, an I2C scanner, and the following games:
+serial monitor, a button test, an I2C scanner, a read-only board EEPROM viewer,
+and a BQ27220 fuel-gauge dashboard. The menu status bar also shows the live
+battery level and charge/discharge state, matching the original Linux launcher.
+The included games are:
 
 - Beaglegotchi
 - Snake
@@ -65,6 +68,19 @@ i2c read_byte i2c@20000000 0x6a 0x0f
 On the tested Rev A badge, these commands read the EEPROM and fuel gauge and
 return the IMU's expected `WHO_AM_I` value of `0x6a`. The optional SHT40 at
 `0x44` did not acknowledge under either Linux or Zephyr.
+
+The FT24C32A board-ID EEPROM is registered through Zephyr's EEPROM API as a
+4096-byte, 16-bit-addressed, read-only device. The `EEPROM Reader` tool pages
+through its contents without offering a write action. The EEPROM shell is also
+enabled for diagnostics; devicetree's `read-only` property makes shell write and
+fill operations fail with `-EACCES`.
+
+The BQ27220 is exposed through Zephyr's generic fuel-gauge API by a local,
+read-only driver. It reports state of charge and health, voltage, current,
+temperature, remaining/full capacity, cycle count, runtime estimates, presence,
+and status flags. It deliberately does not implement unsealing, calibration,
+configuration, or set-property operations. The serial shell's `battery` command
+prints the same typed telemetry used by the dashboard.
 
 These mappings are based on the
 [BeagleBadge Rev A V0.7 schematic](https://github.com/beagleboard/BeagleBadge/blob/main/design/BeagleBadge_RevA_V0.7_SCH_251107.pdf).

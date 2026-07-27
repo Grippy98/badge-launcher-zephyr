@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+
+description: Texas Instruments BQ27220 single-cell CEDV fuel gauge
+
+compatible: "ti,bq27220"
+
+include: [i2c-device.yaml, fuel-gauge.yaml]

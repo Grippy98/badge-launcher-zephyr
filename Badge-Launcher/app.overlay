@@ -43,6 +43,8 @@
 		i2c0 = &main_i2c0;
 		i2c1 = &main_i2c1;
 		i2c2 = &main_i2c2;
+		eeprom0 = &board_eeprom;
+		fuel-gauge0 = &fuel_gauge;
 	};
 
 	leds {
@@ -110,6 +112,24 @@
 	pinctrl-0 = <&badge_i2c0_default>;
 	pinctrl-names = "default";
 	status = "okay";
+
+	/* U35: 32-Kbit board-ID EEPROM, hardware write-protected. */
+	board_eeprom: eeprom@50 {
+		compatible = "atmel,at24";
+		reg = <0x50>;
+		size = <4096>;
+		pagesize = <32>;
+		address-width = <16>;
+		timeout = <5>;
+		read-only;
+	};
+
+	/* U43: single-cell CEDV fuel gauge. */
+	fuel_gauge: fuel-gauge@55 {
+		compatible = "ti,bq27220";
+		reg = <0x55>;
+		status = "okay";
+	};
 };
 
 &main_i2c1 {

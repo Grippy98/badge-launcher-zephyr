@@ -6,10 +6,13 @@
 #include "beaglegotchi.h"
 #include "brick_breaker.h"
 #include "button_test.h"
+#include "battery_status.h"
 #include "chip_tunez.h"
 #include "doom_app.h"
 #include "dvd_app.h"
+#include "eeprom_reader_app.h"
 #include "froggr.h"
+#include "fuel_gauge_app.h"
 #include "i2c_scanner_app.h"
 #include "serial_monitor.h"
 #include "shutdown_app.h"
@@ -18,6 +21,8 @@
 #include "timer_app.h"
 
 #include <errno.h>
+#include <stdio.h>
+#include <string.h>
 #include <zephyr/drivers/display.h>
 #include <lvgl_zephyr.h>
 #include <zephyr/random/random.h>
@@ -143,9 +148,10 @@ static App *apps_apps[] = {&badge_mode_app, &dvd_app, &chip_tunez_app,
 #define NUM_APPS_CAT 4
 
 // Tools
-static App *apps_tools[] = {&i2c_scanner_app, &button_test_app,
+static App *apps_tools[] = {&i2c_scanner_app, &eeprom_reader_app,
+                            &fuel_gauge_app, &button_test_app,
                             &serial_monitor_app};
-#define NUM_TOOLS 3
+#define NUM_TOOLS 5
 
 // Settings
 static App *apps_settings[] = {&mute_app, &about_app, &shutdown_app};
@@ -168,14 +174,72 @@ static lv_obj_t *menu_list_cont;
 static lv_obj_t *arrow_up;
 static lv_obj_t *arrow_down;
 static lv_obj_t *menu_items[10]; // Max items viewable/cache
+static lv_obj_t *menu_battery_label;
+static int64_t menu_battery_last_poll;
+static char menu_battery_text[32];
 
 static void update_menu_selection(void); // Forward Declaration
+
+#define MENU_STATUS_BAR_HEIGHT 24
+#define MENU_BATTERY_REFRESH_MS 5000
+
+static const char *menu_battery_icon(uint8_t percent) {
+  if (percent > 90U)
+    return LV_SYMBOL_BATTERY_FULL;
+  if (percent > 70U)
+    return LV_SYMBOL_BATTERY_3;
+  if (percent > 50U)
+    return LV_SYMBOL_BATTERY_2;
+  if (percent > 20U)
+    return LV_SYMBOL_BATTERY_1;
+  return LV_SYMBOL_BATTERY_EMPTY;
+}
+
+static void update_menu_battery(bool force) {
+  struct badge_battery_summary battery;
+  char text[sizeof(menu_battery_text)];
+  const char *marker;
+  int64_t now = k_uptime_get();
+  int ret;
+
+  if (menu_battery_label == NULL)
+    return;
+  if (!force && now - menu_battery_last_poll < MENU_BATTERY_REFRESH_MS)
+    return;
+
+  menu_battery_last_poll = now;
+  ret = badge_battery_read_summary(&battery);
+  if (ret < 0) {
+    snprintf(text, sizeof(text), LV_SYMBOL_BATTERY_EMPTY " --%% ?");
+  } else {
+    switch (battery.state) {
+    case BADGE_BATTERY_CHARGING:
+      marker = LV_SYMBOL_CHARGE;
+      break;
+    case BADGE_BATTERY_DISCHARGING:
+      marker = "v";
+      break;
+    default:
+      marker = "=";
+      break;
+    }
+
+    snprintf(text, sizeof(text), "%s %u%% %s",
+             menu_battery_icon(battery.state_of_charge_pct),
+             battery.state_of_charge_pct, marker);
+  }
+
+  if (strcmp(text, menu_battery_text) != 0) {
+    snprintf(menu_battery_text, sizeof(menu_battery_text), "%s", text);
+    lv_label_set_text(menu_battery_label, menu_battery_text);
+  }
+}
 
 static void create_menu_item(lv_obj_t *parent, int index, const char *text) {
   // Container
   lv_obj_t *cont = lv_obj_create(parent);
   lv_obj_set_size(cont, LV_PCT(100),
-                  40); // Fill width of parent column, fixed height
+                  36); // Fill width of parent column, fixed height
   lv_obj_set_style_pad_all(cont, 0, 0);
   lv_obj_set_style_border_width(cont, 1, 0); // 1px border by default
   lv_obj_set_style_radius(cont, 0, 0);       // No radius for sharp E-Ink look
@@ -311,9 +375,35 @@ static void menu_enter(void) {
                           0); // Ensure solid background
   lv_obj_set_style_bg_color(lv_scr_act(), lv_color_white(), 0);
 
+  // Linux launcher-style top bar: keep battery telemetry visible in menus.
+  lv_obj_t *status_bar = lv_obj_create(lv_scr_act());
+  lv_obj_set_size(status_bar, LV_PCT(100), MENU_STATUS_BAR_HEIGHT);
+  lv_obj_align(status_bar, LV_ALIGN_TOP_MID, 0, 0);
+  lv_obj_set_style_bg_color(status_bar, lv_color_white(), 0);
+  lv_obj_set_style_bg_opa(status_bar, LV_OPA_COVER, 0);
+  lv_obj_set_style_border_width(status_bar, 1, 0);
+  lv_obj_set_style_border_side(status_bar, LV_BORDER_SIDE_BOTTOM, 0);
+  lv_obj_set_style_radius(status_bar, 0, 0);
+  lv_obj_set_style_pad_hor(status_bar, 5, 0);
+  lv_obj_set_style_pad_ver(status_bar, 1, 0);
+
+  lv_obj_t *status_title = lv_label_create(status_bar);
+  lv_label_set_text(status_title, "BeagleBadge Launcher");
+  lv_obj_align(status_title, LV_ALIGN_LEFT_MID, 0, 0);
+  lv_obj_set_style_text_font(status_title, &lv_font_montserrat_14, 0);
+
+  menu_battery_label = lv_label_create(status_bar);
+  lv_label_set_text(menu_battery_label, "");
+  lv_obj_align(menu_battery_label, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_obj_set_style_text_font(menu_battery_label, &lv_font_montserrat_14, 0);
+  menu_battery_text[0] = '\0';
+  menu_battery_last_poll = 0;
+  update_menu_battery(true);
+
   // Main Flex Container - ROW Layout (Side-by-Side)
   lv_obj_t *main_flex = lv_obj_create(lv_scr_act());
-  lv_obj_set_size(main_flex, LV_PCT(100), LV_PCT(100));
+  lv_obj_set_size(main_flex, LV_PCT(100), 300 - MENU_STATUS_BAR_HEIGHT);
+  lv_obj_align(main_flex, LV_ALIGN_BOTTOM_MID, 0, 0);
   lv_obj_set_style_border_width(main_flex, 0, 0);
   lv_obj_set_style_pad_all(main_flex, 0, 0);
   lv_obj_set_flex_flow(main_flex, LV_FLEX_FLOW_ROW); // Horizontal
@@ -392,9 +482,8 @@ static void menu_enter(void) {
   // Scroll Container
   menu_list_cont = lv_obj_create(right_panel);
   lv_obj_set_width(menu_list_cont, LV_PCT(100));
-  // Fixed height: 5 items * 40px + 4 gaps * 5px + 10px padding = 230px.
-  // Set to 230px to fit exactly.
-  lv_obj_set_height(menu_list_cont, 230);
+  // Five 36px items plus gaps and padding fit below the status bar.
+  lv_obj_set_height(menu_list_cont, 210);
   lv_obj_set_style_border_width(menu_list_cont, 0, 0);
   lv_obj_set_flex_flow(menu_list_cont, LV_FLEX_FLOW_COLUMN);
   lv_obj_set_style_pad_all(menu_list_cont, 5, 0);
@@ -417,6 +506,8 @@ static void menu_enter(void) {
 }
 
 static void menu_update(void) {
+
+  update_menu_battery(false);
 
   static int btn_up_prev = 0;
   static int btn_right_prev = 0;
@@ -532,7 +623,7 @@ static void menu_update(void) {
   }
 }
 
-static void menu_exit(void) {}
+static void menu_exit(void) { menu_battery_label = NULL; }
 
 App menu_app = {.name = "Menu",
                 .enter = menu_enter,

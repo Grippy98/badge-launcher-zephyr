@@ -10,6 +10,10 @@ set(DOOMGENERIC_DIR "${WEST_TOPDIR}/deps/doomgeneric/doomgeneric")
 
 target_sources(app PRIVATE 
     src/main.c
+    src/battery_status.c
+    src/bq27220.c
+    src/eeprom_reader_app.c
+    src/fuel_gauge_app.c
     src/snake_game.c
     src/button_test.c
     src/beaglegotchi.c
