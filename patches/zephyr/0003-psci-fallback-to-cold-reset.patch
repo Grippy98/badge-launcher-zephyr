@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BeagleBadge maintainers <maintainers@beagleboard.org>
+Date: Mon, 27 Jul 2026 00:00:00 -0500
+Subject: [PATCH] pm_cpu_ops: psci: fall back when warm reset is unsupported
+
+PSCI SYSTEM_RESET2 is optional even when firmware implements PSCI 1.1.
+Treat every non-negative PSCI_FEATURES result as support, and fall back to
+the mandatory SYSTEM_RESET call when RESET2 is unavailable. Without the
+fallback, `sys_reboot(SYS_REBOOT_WARM)` returns and spins forever on AM62L
+firmware that does not implement SYSTEM_RESET2.
+---
+ drivers/pm_cpu_ops/pm_cpu_ops_psci.c | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/pm_cpu_ops/pm_cpu_ops_psci.c b/drivers/pm_cpu_ops/pm_cpu_ops_psci.c
+index b020fda84a5..1536d56b94c 100644
+--- a/drivers/pm_cpu_ops/pm_cpu_ops_psci.c
++++ b/drivers/pm_cpu_ops/pm_cpu_ops_psci.c
+@@ -125,9 +125,16 @@ int pm_system_reset(unsigned char reset_type)
+ 		return -EINVAL;
+ 	}
+ 
+-	if ((reset_type == SYS_WARM_RESET) &&
+-	    (!psci_features_check(PSCI_FN_NATIVE(1_1, SYSTEM_RESET2)))) {
+-		ret = psci_data.invoke_psci_fn(PSCI_FN_NATIVE(1_1, SYSTEM_RESET2), 0, 0, 0);
++	if (reset_type == SYS_WARM_RESET) {
++		ret = psci_features_check(PSCI_FN_NATIVE(1_1, SYSTEM_RESET2));
++		if (ret >= 0) {
++			ret = psci_data.invoke_psci_fn(
++				PSCI_FN_NATIVE(1_1, SYSTEM_RESET2), 0, 0, 0);
++		} else {
++			LOG_WRN("PSCI SYSTEM_RESET2 is not supported; falling back to cold reset");
++			ret = psci_data.invoke_psci_fn(
++				PSCI_FN_NATIVE(0_2, SYSTEM_RESET), 0, 0, 0);
++		}
+ 	} else if (reset_type == SYS_COLD_RESET) {
+ 		ret = psci_data.invoke_psci_fn(PSCI_FN_NATIVE(0_2, SYSTEM_RESET), 0, 0, 0);
+ 	} else {
+-- 
+2.50.1

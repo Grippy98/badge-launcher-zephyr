@@ -152,6 +152,20 @@ icache off
 go 0x82000000
 ```
 
+## Rebooting from Zephyr
+
+Software reset is available from the serial shell through the AM62L PSCI
+firmware interface:
+
+```text
+kernel reboot cold
+kernel reboot warm
+```
+
+Cold reset uses PSCI `SYSTEM_RESET`. Warm reset uses `SYSTEM_RESET2` when the
+installed TF-A supports it; otherwise the included Zephyr patch safely falls
+back to a cold reset. Both paths return to the normal U-Boot boot selector.
+
 ## SD-card development boot
 
 With a FAT16/FAT32 SD-card boot partition, copy `zephyr.bin` to the partition
